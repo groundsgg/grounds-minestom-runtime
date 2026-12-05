@@ -4,69 +4,127 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.time.Duration
 import org.slf4j.LoggerFactory
 
 /**
- * Decrements the Agones `matches` Counter on this GameServer through the Agones SDK sidecar's local
- * REST API (injected into every GameServer pod).
- *
- * Allocation increments the counter — that's the matchmaker's job, done at allocation time. Only
- * the server itself knows when a hosted match actually ends, so decrementing is this class's whole
- * job.
- *
- * Never throws: a counter that fails to decrement just leaks one advertised slot, which is a cheap
- * problem. Taking down a server that is hosting other, live matches over a sidecar hiccup would be
- * a far more expensive one.
+ * Relative releases and absolute corrections share one asynchronous PATCH at a time. Releases
+ * arriving during a PATCH occupy one integer and form the next countDiff. A transport error may
+ * have followed a successful write, so only a later observed drift can repair the count.
  */
-class AgonesCounters(
-    port: Int = System.getenv("AGONES_SDK_HTTP_PORT")?.toIntOrNull() ?: 9358,
-    private val counterName: String = "matches",
-) : MatchCounters {
+class AgonesCounters
+internal constructor(port: Int, private val counterName: String, private val timeout: Duration) :
+    MatchCounters {
+    @JvmOverloads
+    constructor(
+        port: Int = System.getenv("AGONES_SDK_HTTP_PORT")?.toIntOrNull() ?: 9358,
+        counterName: String = "matches",
+    ) : this(port, counterName, Duration.ofSeconds(2))
+
     private val logger = LoggerFactory.getLogger(AgonesCounters::class.java)
-    private val client = HttpClient.newHttpClient()
+    private val client = HttpClient.newBuilder().connectTimeout(timeout).build()
     private val endpoint = URI.create("http://localhost:$port/v1beta1/counters/$counterName")
+    private var writing = false
+    private var pending = 0L
+    private var revision = 0L
 
-    override fun decrement() = patch("""{"name":"$counterName","countDiff":-1}""", "decrement")
-
-    override fun reconcile(live: Int) =
-        patch("""{"name":"$counterName","count":$live}""", "reconcile to $live")
-
-    private fun patch(body: String, what: String) {
-        try {
-            val request =
-                HttpRequest.newBuilder(endpoint)
-                    .header("Content-Type", "application/json")
-                    .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
-                    .build()
-            val response = client.send(request, HttpResponse.BodyHandlers.discarding())
-            if (response.statusCode() !in 200..299) {
-                logger.warn(
-                    "Agones counter {} got HTTP {} from {}",
-                    what,
-                    response.statusCode(),
-                    endpoint,
-                )
+    override fun decrement() {
+        synchronized(this) {
+            revision++
+            if (writing) {
+                pending++
+                return
             }
+            writing = true
+        }
+        Thread.ofVirtual().name("match-slot-update").start { patch("countDiff", -1) }
+    }
+
+    /** Identifies an interval in which the counter had no local writes outstanding. */
+    @Synchronized internal fun settledVersion(): Long? = revision.takeUnless { writing }
+
+    override fun reconcile(live: Int) {
+        val version = settledVersion() ?: return
+        reconcile(live, version)
+    }
+
+    internal fun reconcile(live: Int, expectedVersion: Long) {
+        synchronized(this) {
+            if (writing || revision != expectedVersion) return
+            writing = true
+            revision++
+        }
+        patch("count", live.toLong())
+    }
+
+    private fun patch(field: String, amount: Long) {
+        val body = """{"name":"$counterName","$field":$amount}"""
+        val request =
+            HttpRequest.newBuilder(endpoint)
+                .timeout(timeout)
+                .header("Content-Type", "application/json")
+                .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
+                .build()
+        try {
+            client
+                .sendWithin(request, HttpResponse.BodyHandlers.discarding(), timeout)
+                .whenComplete { response, failure ->
+                    if (failure != null || response.statusCode() !in 200..299) {
+                        logger.warn(
+                            "Agones counter update unconfirmed (counter={}, field={}, amount={}, status={})",
+                            counterName,
+                            field,
+                            amount,
+                            response?.statusCode(),
+                            failure,
+                        )
+                    } else if (field == "count") {
+                        logger.info(
+                            "Agones counter reconciliation accepted (counter={}, count={})",
+                            counterName,
+                            amount,
+                        )
+                    }
+                    nextRelease()
+                }
         } catch (e: Exception) {
-            logger.warn("Agones counter {} failed", what, e)
+            logger.warn(
+                "Agones counter update failed (counter={}, field={}, amount={})",
+                counterName,
+                field,
+                amount,
+                e,
+            )
+            nextRelease()
         }
     }
 
-    /** The counter's advertised count, or null if the sidecar will not say. */
+    private fun nextRelease() {
+        val amount =
+            synchronized(this) {
+                if (pending == 0L) {
+                    writing = false
+                    return
+                }
+                pending.also { pending = 0 }
+            }
+        patch("countDiff", -amount)
+    }
+
+    /** Called only by the maintenance worker. An unconfirmed read never authorizes a correction. */
     fun advertised(): Int? =
         try {
-            val request = HttpRequest.newBuilder(endpoint).GET().build()
-            val response = client.send(request, HttpResponse.BodyHandlers.ofString())
+            val request = HttpRequest.newBuilder(endpoint).timeout(timeout).GET().build()
+            val response =
+                client.sendWithin(request, HttpResponse.BodyHandlers.ofString(), timeout).join()
             if (response.statusCode() !in 200..299) null
             else COUNT.find(response.body())?.groupValues?.get(1)?.toIntOrNull()
         } catch (e: Exception) {
-            logger.warn("Agones counter read failed", e)
+            logger.warn("Agones counter read failed (counter={})", counterName, e)
             null
         }
 
     private companion object {
-        // The sidecar answers with the counter object; count is the only field this needs and a
-        // JSON dependency is not worth carrying into every gameserver for one integer.
         val COUNT = Regex("\"count\"\\s*:\\s*\"?(\\d+)\"?")
     }
 }

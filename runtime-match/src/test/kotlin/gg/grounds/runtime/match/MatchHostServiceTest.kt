@@ -185,7 +185,7 @@ class MatchHostServiceTest {
     private fun service(handler: MatchHandler): MatchHostService =
         MatchHostService(MatchRegistry(NoopCounters), handler)
 
-    private class MapServiceRegistry : ServiceRegistry {
+    internal class MapServiceRegistry : ServiceRegistry {
         private val services = linkedMapOf<ServiceKey<*>, Any>()
 
         override fun <T : Any> register(key: ServiceKey<T>, service: T) {

@@ -140,6 +140,44 @@ class PreparedMatchTest {
     }
 
     @Test
+    fun `a stuck preparation reserves capacity until retirement and cannot signal after reuse`() {
+        val old = Handler()
+        val registry = MatchRegistry(counters, null, terminalCapacity = 1)
+        val service =
+            MatchHostService(
+                registry,
+                old,
+                null,
+                signal,
+                Executor { it.run() },
+                preparationLimit = 1,
+            )
+        assertTrue(service.startMatch(request()).accepted)
+        val second = request().toBuilder().setMatchId("second").build()
+        assertFalse(service.startMatch(second).accepted)
+        registry.finish("m1")
+        val fresh = request().toBuilder().setMatchId("fresh").build()
+        assertTrue(service.startMatch(fresh).accepted)
+        old.ready.complete(Unit)
+        assertEquals(listOf("fresh"), signals.map { it.first })
+    }
+
+    @Test
+    fun `a ready round replay does not repeat HTTP and reports the original handshake`() {
+        val handler = Handler()
+        val service = service(handler)
+        assertTrue(service.startMatch(request()).signalsReady)
+        handler.ready.complete(Unit)
+        assertTrue(service.startMatch(request()).signalsReady)
+        assertEquals(1, handler.preparedCalls)
+        assertEquals(1, signals.size)
+
+        val ordinary = service(Handler())
+        assertFalse(ordinary.startMatch(request(waitForReady = false)).signalsReady)
+        assertFalse(ordinary.startMatch(request()).signalsReady)
+    }
+
+    @Test
     fun `a cancel from the matchmaker discards the round and frees its slot once`() {
         val handler = Handler()
         val registry = MatchRegistry(counters)

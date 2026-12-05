@@ -44,7 +44,14 @@ internal class HttpMatchReadySignal(
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(body))
                 token()?.let { request.header("Authorization", "Bearer $it") }
-                val response = http.send(request.build(), HttpResponse.BodyHandlers.ofString())
+                val response =
+                    http
+                        .sendWithin(
+                            request.build(),
+                            HttpResponse.BodyHandlers.ofString(),
+                            Duration.ofSeconds(3),
+                        )
+                        .join()
                 if (response.statusCode() == 200) {
                     return ROUTED.find(response.body())?.groupValues?.get(1) == "true"
                 }

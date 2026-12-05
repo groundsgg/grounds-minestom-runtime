@@ -101,6 +101,58 @@ class MatchRegistryTest {
         assertEquals(1, registry.live(), "the accepted match must still be hosted")
     }
 
+    @Test
+    fun `a finished allocation cannot be started or released again`() {
+        val counters = FakeMatchCounters()
+        val registry = MatchRegistry(counters)
+        val match = testMatch("finished")
+        assertTrue(registry.accept(match) {})
+        registry.finish(match.matchId)
+        var replayed = false
+        assertFalse(registry.accept(match) { replayed = true })
+        assertFalse(replayed)
+        registry.finish(match.matchId)
+        assertEquals(1, counters.decrements)
+    }
+
+    @Test
+    fun `replaying a refusal never runs the handler or releases its allocation again`() {
+        val counters = FakeMatchCounters()
+        val registry = MatchRegistry(counters)
+        val match = testMatch("refused")
+        var starts = 0
+        repeat(2) {
+            assertFalse(
+                registry.accept(match) {
+                    starts++
+                    error("full")
+                }
+            )
+        }
+        assertEquals(1, starts)
+        assertEquals(1, counters.decrements)
+    }
+
+    @Test
+    fun `active and terminal capacities and terminal age bound ownership`() {
+        var clock = 0L
+        val counters = FakeMatchCounters()
+        val registry =
+            MatchRegistry(counters, null, 1, 2, java.time.Duration.ofNanos(10), { clock })
+        assertTrue(registry.accept(testMatch("live")) {})
+        assertFalse(registry.accept(testMatch("refused")) {})
+        assertFalse(registry.accept(testMatch("refused")) {})
+        registry.finish("live")
+        assertFalse(registry.accept(testMatch("live")) {})
+        assertTrue(registry.accept(testMatch("other")) {})
+        registry.finish("other")
+        assertTrue(registry.accept(testMatch("refused")) {}, "oldest terminal ID was evicted")
+        registry.finish("refused")
+        clock = 10
+        assertTrue(registry.accept(testMatch("other")) {}, "terminal ID expired")
+        assertEquals(4, counters.decrements)
+    }
+
     private fun testMatch(matchId: String): PushedMatch =
         PushedMatch(matchId, modeId = "duel", teams = listOf(listOf(UUID.randomUUID())))
 

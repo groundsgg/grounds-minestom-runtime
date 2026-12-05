@@ -5,6 +5,7 @@ package gg.grounds.runtime.match
  * [AgonesCounters] so tests can fake it instead of hitting the Agones SDK sidecar's HTTP API.
  */
 interface MatchCounters {
+    /** Requests one relative release. Returning does not confirm sidecar acceptance. */
     fun decrement()
 
     /**

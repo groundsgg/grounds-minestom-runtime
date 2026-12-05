@@ -140,6 +140,33 @@ class IdleReadinessTest {
         )
     }
 
+    @Test
+    fun `a held counter read does not delay a start or mark a busy server ready`() {
+        val reading = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val readiness =
+            IdleReadiness(
+                { true },
+                {
+                    reading.countDown()
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    0
+                },
+                state,
+                Duration.ZERO,
+            )
+        val tick = java.util.concurrent.CompletableFuture.runAsync { readiness.tick() }
+        try {
+            assertTrue(reading.await(1, java.util.concurrent.TimeUnit.SECONDS))
+            java.util.concurrent.CompletableFuture.runAsync { readiness.busy() }
+                .get(1, java.util.concurrent.TimeUnit.SECONDS)
+        } finally {
+            release.countDown()
+            tick.get(1, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        assertEquals(0, state.readies)
+    }
+
     private fun readyNow() {
         readiness.tick()
         advance(GRACE)
