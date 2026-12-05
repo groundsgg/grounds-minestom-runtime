@@ -51,6 +51,7 @@ class MatchHostModule(
     private var connection: Connection? = null
     private var dispatcher: Dispatcher? = null
     private var drift: ScheduledExecutorService? = null
+    private val replies = MatchReplies()
     private lateinit var commands: MatchCommands
     private lateinit var slotDrift: SlotDrift
     private var readiness: IdleReadiness? = null
@@ -66,34 +67,44 @@ class MatchHostModule(
         private set
 
     override fun install(ctx: GroundsServerContext) {
+        val counters = AgonesCounters()
+        val readiness =
+            IdleReadiness.graceFromEnv()?.let { grace ->
+                IdleReadiness(
+                    { matches.idle() },
+                    counters::advertised,
+                    AgonesGameServerState(),
+                    grace,
+                )
+            }
+        install(ctx, counters, readiness)
+    }
+
+    internal fun install(
+        ctx: GroundsServerContext,
+        counters: AgonesCounters,
+        readiness: IdleReadiness?,
+    ) {
+        this.counters = counters
         // The runtime's registry when its metrics endpoint is on; otherwise one that records into
         // nothing, so the timeline still logs and traces.
         val meters = ctx.services.get<MeterRegistry>() ?: CompositeMeterRegistry()
         val tracer = MatchTracing.fromEnv().also { tracing = it }.tracer
         recorder = RuntimeMatchTimeline(meters, tracer)
         timeline = recorder
-        counters = AgonesCounters()
-        val readiness =
-            IdleReadiness.graceFromEnv()?.let { grace ->
-                IdleReadiness(
-                    { matches.idle() && !commands.hasStarts() },
-                    counters::advertised,
-                    AgonesGameServerState(),
-                    grace,
-                )
-            }
         this.readiness = readiness
-        matches = MatchRegistry(counters, recorder)
-        commands =
-            MatchCommands(
-                matches,
-                {
-                    readiness?.busyAsync { task ->
-                        Thread.ofVirtual().name("match-reallocate").start(task)
-                    } ?: java.util.concurrent.CompletableFuture.completedFuture(true)
-                },
-            )
-        slotDrift = SlotDrift(matches, counters, commands::hasStarts)
+        val beforeStart = {
+            readiness?.busyAsync { task -> Thread.ofVirtual().name("match-reallocate").start(task) }
+                ?: java.util.concurrent.CompletableFuture.completedFuture(true)
+        }
+        // Public synchronous accept is a worker API. An NATS command already awaits the same
+        // gate asynchronously while its queue reservation prevents the server going idle.
+        matches =
+            MatchRegistry(counters, recorder) {
+                check(beforeStart().join()) { "GameServer allocation unconfirmed" }
+            }
+        commands = MatchCommands(matches, beforeStart)
+        slotDrift = SlotDrift(matches, counters)
         // Looked up per push, so a module installed after this one still gets the roster.
         service =
             MatchHostService(
@@ -173,7 +184,7 @@ class MatchHostModule(
         val cancelSubject = "match.host.$serverName.cancel"
         dispatcher =
             connection.createDispatcher().also {
-                it.subscribe(subject) { message -> respond(connection, message) }
+                it.subscribe(subject) { message -> respond(message, connection::publish) }
                 it.subscribe(cancelSubject) { message -> cancel(message) }
             }
         logger.info("MatchHost listening on {} and {}", subject, cancelSubject)
@@ -199,7 +210,7 @@ class MatchHostModule(
             null
         }
 
-    private fun respond(connection: Connection, message: Message) {
+    internal fun respond(message: Message, publish: (String, ByteArray) -> Unit) {
         val replyTo = message.replyTo
         if (replyTo == null) {
             logger.warn("Dropping a StartMatch with no reply subject; there is nobody to answer")
@@ -214,36 +225,52 @@ class MatchHostModule(
                 // deadline and then reads a contract mismatch as a server that went quiet
                 // — the one failure it has no way to tell apart from a lost message.
                 logger.error("Unparseable StartMatch on {}", message.subject, e)
-                connection.publish(replyTo, refusal("malformed request"))
+                reserveReply("unknown")?.publish { publish(replyTo, refusal("malformed request")) }
                 return
             }
-        when (
-            val admission =
-                commands.start(request.matchId) {
-                    val reply =
-                        if (it) service.startMatch(request, headers(message)).toByteArray()
-                        else refusal("allocation unconfirmed")
-                    connection.publish(replyTo, reply)
+        val id = request.matchId
+        val reply =
+            reserveReply(id)
+                ?: run {
+                    commands.refuseUnanswered(id)
+                    return
                 }
-        ) {
-            MatchCommands.Admission.Queued -> Unit
-            MatchCommands.Admission.Refused ->
-                connection.publish(replyTo, refusal("match host busy"))
-            is MatchCommands.Admission.Hosted ->
-                connection.publish(
-                    replyTo,
-                    StartMatchReply.newBuilder()
-                        .setAccepted(true)
-                        .setSignalsReady(admission.signalsReady)
-                        .build()
-                        .toByteArray(),
-                )
-            MatchCommands.Admission.DuplicatePending ->
-                logger.warn(
-                    "Match reply deferred to caller timeout (matchId={}, reason=duplicate_overload)",
-                    request.matchId,
-                )
+        fun complete(admission: MatchAdmission) {
+            val response =
+                when (admission) {
+                    MatchAdmission.Confirmed ->
+                        service
+                            .startMatch(request, headers(message), allocationConfirmed = true)
+                            .toByteArray()
+                    is MatchAdmission.Refused -> refusal(admission.reason)
+                    is MatchAdmission.Hosted ->
+                        StartMatchReply.newBuilder()
+                            .setAccepted(true)
+                            .setSignalsReady(admission.signalsReady)
+                            .build()
+                            .toByteArray()
+                    MatchAdmission.DuplicatePending -> {
+                        reply.abandon()
+                        logger.warn(
+                            "Match reply omitted (matchId={}, operation=publish, reason=decision_pending)",
+                            id,
+                        )
+                        return
+                    }
+                }
+            reply.publish { publish(replyTo, response) }
         }
+        commands.start(id, reply::abandon, ::complete)?.let(::complete)
+    }
+
+    private fun reserveReply(id: String): MatchReplies.Reply? {
+        val reservation = replies.reserve(id)
+        if (reservation == null)
+            logger.warn(
+                "Match reply omitted (matchId={}, operation=publish, reason=writer_unavailable)",
+                id,
+            )
+        return reservation
     }
 
     private fun refusal(reason: String) =
@@ -295,6 +322,7 @@ class MatchHostModule(
         dispatcher?.let { connection?.closeDispatcher(it) }
         dispatcher = null
         if (::commands.isInitialized) commands.close()
+        replies.close()
         connection?.close()
         connection = null
         tracing?.close()

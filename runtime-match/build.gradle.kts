@@ -63,4 +63,5 @@ dependencies {
     testImplementation("io.opentelemetry:opentelemetry-sdk-testing:1.67.0")
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testRuntimeOnly("org.slf4j:slf4j-jdk14:2.0.18")
 }

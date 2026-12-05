@@ -6,7 +6,6 @@ import java.time.Duration
 internal class SlotDrift(
     private val matches: MatchRegistry,
     private val counters: AgonesCounters,
-    private val hasQueuedStarts: () -> Boolean,
     private val interval: Duration = Duration.ofMinutes(1),
     private val clock: () -> Long = System::nanoTime,
 ) {
@@ -24,12 +23,10 @@ internal class SlotDrift(
         val prior = previous
         previous = null
         val version = counters.settledVersion() ?: return
-        if (hasQueuedStarts()) return
         val snapshot = matches.allocationSnapshot() ?: return
         val advertised = counters.advertised() ?: return
         if (
             advertised <= snapshot.count ||
-                hasQueuedStarts() ||
                 snapshot != matches.allocationSnapshot() ||
                 counters.settledVersion() != version
         )
@@ -37,7 +34,7 @@ internal class SlotDrift(
         val current = Observation(snapshot.revision, version, advertised)
         val now = clock()
         if (current == prior && now - observedAt >= interval.toNanos()) {
-            counters.reconcile(snapshot.count, version)
+            matches.reserveCorrection(snapshot, counters, version)?.invoke()
         } else {
             if (current != prior) observedAt = now
             previous = current

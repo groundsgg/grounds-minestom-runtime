@@ -44,7 +44,11 @@ internal constructor(
     fun startMatch(request: StartMatchRequest): StartMatchReply =
         startMatch(request, PushHeaders.NONE)
 
-    internal fun startMatch(request: StartMatchRequest, headers: PushHeaders): StartMatchReply {
+    internal fun startMatch(
+        request: StartMatchRequest,
+        headers: PushHeaders,
+        allocationConfirmed: Boolean = false,
+    ): StartMatchReply {
         if (request.matchId.isBlank()) return reply(accepted = false, reason = "missing match id")
         val teams = request.teamsList
         if (teams.all { it.playerIdsList.isEmpty() }) {
@@ -79,6 +83,7 @@ internal constructor(
                     handler.start(match)
                 },
                 signalsReady,
+                allocationConfirmed,
             ) {
                 prepared?.cancel(false)
             }

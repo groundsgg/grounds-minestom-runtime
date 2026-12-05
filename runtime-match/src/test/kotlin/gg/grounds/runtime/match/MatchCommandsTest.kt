@@ -30,16 +30,14 @@ class MatchCommandsTest {
             val cancelledLive = CountDownLatch(1)
             val cancelledPending = CountDownLatch(1)
             assertEquals(
-                MatchCommands.Admission.Queued,
+                null,
                 commands.start("pending") { allowed ->
-                    assertTrue(allowed)
+                    assertEquals(MatchAdmission.Confirmed, allowed)
                     registry.accept(pending) { events.add("start") }
                 },
             )
-            assertEquals(MatchCommands.Admission.DuplicatePending, commands.start("pending") {})
-            repeat(2) {
-                assertEquals(MatchCommands.Admission.Refused, commands.start("overflow") {})
-            }
+            assertEquals(MatchAdmission.DuplicatePending, commands.start("pending") {})
+            repeat(2) { assertTrue(commands.start("overflow") {} is MatchAdmission.Refused) }
             commands.cancel("pending") {
                 events.add("cancel")
                 registry.finish("pending")

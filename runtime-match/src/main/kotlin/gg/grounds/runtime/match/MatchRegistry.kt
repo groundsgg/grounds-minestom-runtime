@@ -30,6 +30,7 @@ internal constructor(
     private val terminal = linkedMapOf<String, Long>()
     private var revision = 0L
     private var releasing = 0
+    private var queuedStarts = 0
 
     fun accept(match: PushedMatch, handler: MatchHandler): Boolean =
         accept(match, handler, false) {}
@@ -39,6 +40,7 @@ internal constructor(
         match: PushedMatch,
         handler: MatchHandler,
         signalsReady: Boolean,
+        allocationConfirmed: Boolean = false,
         onRetired: () -> Unit,
     ): Boolean {
         val id = match.matchId
@@ -62,7 +64,7 @@ internal constructor(
         }
         if (owner !== attempt) return owner.accepted.join()
         try {
-            onAccepting()
+            if (!allocationConfirmed) onAccepting()
             handler.start(match)
         } catch (failure: Throwable) {
             logger.error("Match admission failed (matchId={})", id, failure)
@@ -90,10 +92,14 @@ internal constructor(
         return true
     }
 
+    /** A replay result is final for this delivery, even if its entry expires before reply. */
     @Synchronized
-    internal fun known(id: String): Boolean {
+    internal fun replay(id: String): MatchAdmission? {
         expire()
-        return id in active || id in terminal
+        if (id in terminal) return MatchAdmission.Refused("match host refused the match")
+        val owner = active[id] ?: return null
+        return if (owner.accepted.getNow(false)) MatchAdmission.Hosted(owner.signalsReady)
+        else MatchAdmission.DuplicatePending
     }
 
     @Synchronized internal fun contains(id: String) = id in active
@@ -156,7 +162,19 @@ internal constructor(
 
     @Synchronized fun live(): Int = active.values.count { it.accepted.getNow(false) }
 
-    @Synchronized fun idle(): Boolean = active.isEmpty()
+    @Synchronized fun idle(): Boolean = active.isEmpty() && queuedStarts == 0
+
+    @Synchronized
+    internal fun startQueued() {
+        queuedStarts++
+        revision++
+    }
+
+    @Synchronized
+    internal fun startProcessed() {
+        queuedStarts--
+        revision++
+    }
 
     internal data class AllocationSnapshot(val revision: Long, val count: Int)
 
@@ -165,5 +183,16 @@ internal constructor(
      */
     @Synchronized
     internal fun allocationSnapshot(): AllocationSnapshot? =
-        if (releasing == 0) AllocationSnapshot(revision, active.size) else null
+        if (releasing == 0 && queuedStarts == 0) AllocationSnapshot(revision, active.size) else null
+
+    /** Lock order: registry, then counter. Neither lock covers network I/O. */
+    @Synchronized
+    internal fun reserveCorrection(
+        snapshot: AllocationSnapshot,
+        transport: AgonesCounters,
+        version: Long,
+    ): (() -> Unit)? {
+        if (allocationSnapshot() != snapshot) return null
+        return transport.reserveReconciliation(snapshot.count, version)
+    }
 }

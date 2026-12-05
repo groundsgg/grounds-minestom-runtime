@@ -32,9 +32,8 @@ class SlotDriftTest {
         try {
             val counters = AgonesCounters(server.address.port)
             val registry = MatchRegistry(counters)
-            var waiting = false
             var clock = 0L
-            val drift = SlotDrift(registry, counters, { waiting }, clock = { clock })
+            val drift = SlotDrift(registry, counters, clock = { clock })
             val match = PushedMatch("reclaimed", "duel", emptyList())
             assertFalse(registry.accept(match) { error("full") })
             assertEquals("""{"name":"matches","countDiff":-1}""", patches.poll(1, TimeUnit.SECONDS))
@@ -47,9 +46,9 @@ class SlotDriftTest {
             // wire.
             assertFalse(registry.accept(match) {})
             drift.check()
-            waiting = true
+            registry.startQueued()
             drift.check()
-            waiting = false
+            registry.startProcessed()
             drift.check()
             drift.check() // A fixed-rate scheduler can catch up back-to-back after a pause.
             assertTrue(patches.isEmpty())

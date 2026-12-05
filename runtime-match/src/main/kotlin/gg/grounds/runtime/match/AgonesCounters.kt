@@ -45,16 +45,18 @@ internal constructor(port: Int, private val counterName: String, private val tim
 
     override fun reconcile(live: Int) {
         val version = settledVersion() ?: return
-        reconcile(live, version)
+        reserveReconciliation(live, version)?.invoke()
     }
 
-    internal fun reconcile(live: Int, expectedVersion: Long) {
-        synchronized(this) {
-            if (writing || revision != expectedVersion) return
-            writing = true
-            revision++
-        }
-        patch("count", live.toLong())
+    /**
+     * Claims the serial PATCH position. The caller dispatches it after releasing ownership locks.
+     */
+    @Synchronized
+    internal fun reserveReconciliation(live: Int, expectedVersion: Long): (() -> Unit)? {
+        if (writing || revision != expectedVersion) return null
+        writing = true
+        revision++
+        return { patch("count", live.toLong()) }
     }
 
     private fun patch(field: String, amount: Long) {
