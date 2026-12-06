@@ -27,7 +27,11 @@ class AgonesGameServerState(
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString("{}"))
                     .build()
-            val status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+            val status =
+                client
+                    .sendWithin(request, HttpResponse.BodyHandlers.discarding(), TIMEOUT)
+                    .join()
+                    .statusCode()
             if (status !in 200..299) logger.warn("Agones {} got HTTP {}", path, status)
             status in 200..299
         } catch (e: Exception) {

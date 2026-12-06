@@ -51,7 +51,9 @@ class MatchHostModule(
     private var connection: Connection? = null
     private var dispatcher: Dispatcher? = null
     private var drift: ScheduledExecutorService? = null
-    private var suspected = 0
+    private val replies = MatchReplies()
+    private lateinit var commands: MatchCommands
+    private lateinit var slotDrift: SlotDrift
     private var readiness: IdleReadiness? = null
     private var tracing: MatchTracing? = null
     private lateinit var recorder: RuntimeMatchTimeline
@@ -65,13 +67,7 @@ class MatchHostModule(
         private set
 
     override fun install(ctx: GroundsServerContext) {
-        // The runtime's registry when its metrics endpoint is on; otherwise one that records into
-        // nothing, so the timeline still logs and traces.
-        val meters = ctx.services.get<MeterRegistry>() ?: CompositeMeterRegistry()
-        val tracer = MatchTracing.fromEnv().also { tracing = it }.tracer
-        recorder = RuntimeMatchTimeline(meters, tracer)
-        timeline = recorder
-        counters = AgonesCounters()
+        val counters = AgonesCounters()
         val readiness =
             IdleReadiness.graceFromEnv()?.let { grace ->
                 IdleReadiness(
@@ -81,8 +77,34 @@ class MatchHostModule(
                     grace,
                 )
             }
+        install(ctx, counters, readiness)
+    }
+
+    internal fun install(
+        ctx: GroundsServerContext,
+        counters: AgonesCounters,
+        readiness: IdleReadiness?,
+    ) {
+        this.counters = counters
+        // The runtime's registry when its metrics endpoint is on; otherwise one that records into
+        // nothing, so the timeline still logs and traces.
+        val meters = ctx.services.get<MeterRegistry>() ?: CompositeMeterRegistry()
+        val tracer = MatchTracing.fromEnv().also { tracing = it }.tracer
+        recorder = RuntimeMatchTimeline(meters, tracer)
+        timeline = recorder
         this.readiness = readiness
-        matches = MatchRegistry(counters, recorder) { readiness?.busy() }
+        val beforeStart = {
+            readiness?.busyAsync { task -> Thread.ofVirtual().name("match-reallocate").start(task) }
+                ?: java.util.concurrent.CompletableFuture.completedFuture(true)
+        }
+        // Public synchronous accept is a worker API. An NATS command already awaits the same
+        // gate asynchronously while its queue reservation prevents the server going idle.
+        matches =
+            MatchRegistry(counters, recorder) {
+                check(beforeStart().join()) { "GameServer allocation unconfirmed" }
+            }
+        commands = MatchCommands(matches, beforeStart)
+        slotDrift = SlotDrift(matches, counters)
         // Looked up per push, so a module installed after this one still gets the roster.
         service =
             MatchHostService(
@@ -162,7 +184,7 @@ class MatchHostModule(
         val cancelSubject = "match.host.$serverName.cancel"
         dispatcher =
             connection.createDispatcher().also {
-                it.subscribe(subject) { message -> respond(connection, message) }
+                it.subscribe(subject) { message -> respond(message, connection::publish) }
                 it.subscribe(cancelSubject) { message -> cancel(message) }
             }
         logger.info("MatchHost listening on {} and {}", subject, cancelSubject)
@@ -188,28 +210,71 @@ class MatchHostModule(
             null
         }
 
-    private fun respond(connection: Connection, message: Message) {
+    internal fun respond(message: Message, publish: (String, ByteArray) -> Unit) {
         val replyTo = message.replyTo
         if (replyTo == null) {
             logger.warn("Dropping a StartMatch with no reply subject; there is nobody to answer")
             return
         }
-        val reply =
+        val request =
             try {
-                service.startMatch(StartMatchRequest.parseFrom(message.data), headers(message))
+                StartMatchRequest.parseFrom(message.data)
             } catch (e: InvalidProtocolBufferException) {
                 // Refuse out loud rather than let the parse throw out of the dispatcher.
                 // A throw here publishes nothing, so the matchmaker waits out its whole
                 // deadline and then reads a contract mismatch as a server that went quiet
                 // — the one failure it has no way to tell apart from a lost message.
                 logger.error("Unparseable StartMatch on {}", message.subject, e)
-                StartMatchReply.newBuilder()
-                    .setAccepted(false)
-                    .setReason("malformed request")
-                    .build()
+                reserveReply("unknown")?.publish { publish(replyTo, refusal("malformed request")) }
+                return
             }
-        connection.publish(replyTo, reply.toByteArray())
+        val id = request.matchId
+        val reply =
+            reserveReply(id)
+                ?: run {
+                    commands.refuseUnanswered(id)
+                    return
+                }
+        fun complete(admission: MatchAdmission) {
+            val response =
+                when (admission) {
+                    MatchAdmission.Confirmed ->
+                        service
+                            .startMatch(request, headers(message), allocationConfirmed = true)
+                            .toByteArray()
+                    is MatchAdmission.Refused -> refusal(admission.reason)
+                    is MatchAdmission.Hosted ->
+                        StartMatchReply.newBuilder()
+                            .setAccepted(true)
+                            .setSignalsReady(admission.signalsReady)
+                            .build()
+                            .toByteArray()
+                    MatchAdmission.DuplicatePending -> {
+                        reply.abandon()
+                        logger.warn(
+                            "Match reply omitted (matchId={}, operation=publish, reason=decision_pending)",
+                            id,
+                        )
+                        return
+                    }
+                }
+            reply.publish { publish(replyTo, response) }
+        }
+        commands.start(id, reply::abandon, ::complete)?.let(::complete)
     }
+
+    private fun reserveReply(id: String): MatchReplies.Reply? {
+        val reservation = replies.reserve(id)
+        if (reservation == null)
+            logger.warn(
+                "Match reply omitted (matchId={}, operation=publish, reason=writer_unavailable)",
+                id,
+            )
+        return reservation
+    }
+
+    private fun refusal(reason: String) =
+        StartMatchReply.newBuilder().setReason(reason).build().toByteArray()
 
     /**
      * The matchmaker gave a prepared round up before its players came: `{"matchId": "...",
@@ -224,7 +289,7 @@ class MatchHostModule(
                 return
             }
             val reason = CANCEL_REASON.find(body)?.groupValues?.get(1) ?: "cancelled"
-            service.cancel(matchId, "matchmaker: $reason")
+            commands.cancel(matchId) { service.cancel(matchId, "matchmaker: $reason") }
         } catch (e: Exception) {
             logger.error("Failed to handle a match cancel on {}", message.subject, e)
         }
@@ -243,47 +308,11 @@ class MatchHostModule(
         )
     }
 
-    /**
-     * Put the advertised count back to what this server is actually running.
-     *
-     * The counter is a shared number: the matchmaker raises it when it allocates a slot, this
-     * server lowers it when a match ends. Any path that raises without lowering strands a slot
-     * permanently, and a server whose slots are all stranded goes on reporting itself full while
-     * sitting idle — no allocation ever lands on it again and nothing recovers it but a restart.
-     *
-     * **Only ever downwards, and only after two agreeing observations.** Between the matchmaker
-     * incrementing the counter and its StartMatch arriving here, the count is legitimately one
-     * higher than the number of matches running; correcting on a single reading would hand that
-     * slot to somebody else and put two matches where one fits. Two readings a minute apart cannot
-     * both fall inside that window. Never upwards, because a count *below* what is running is the
-     * matchmaker's business and raising it here would fight the allocation it is in the middle of.
-     */
     private fun correctDrift() {
         try {
-            val live = matches.live()
-            val advertised = counters.advertised() ?: return
-            if (advertised <= live) {
-                suspected = 0
-                return
-            }
-            suspected++
-            if (suspected < DRIFT_CONFIRMATIONS) {
-                logger.debug(
-                    "Slot count looks high ({} advertised, {} running); waiting",
-                    advertised,
-                    live,
-                )
-                return
-            }
-            logger.warn(
-                "Correcting leaked match slots: {} advertised, {} actually running",
-                advertised,
-                live,
-            )
-            counters.reconcile(live)
-            suspected = 0
+            slotDrift.check()
         } catch (e: Exception) {
-            logger.warn("Slot drift check failed", e)
+            logger.warn("Match slot reconciliation failed (serverName={})", serverName, e)
         }
     }
 
@@ -292,6 +321,8 @@ class MatchHostModule(
         drift = null
         dispatcher?.let { connection?.closeDispatcher(it) }
         dispatcher = null
+        if (::commands.isInitialized) commands.close()
+        replies.close()
         connection?.close()
         connection = null
         tracing?.close()
@@ -302,8 +333,6 @@ class MatchHostModule(
         const val DEFAULT_NATS_URL = "nats://nats.nats.svc.cluster.local:4222"
         const val DEFAULT_TOKEN_FILE = "/var/run/secrets/grounds/token"
         const val DRIFT_INTERVAL_SECONDS = 60L
-        /** Two agreeing readings, so a match in flight is never mistaken for a leak. */
-        const val DRIFT_CONFIRMATIONS = 2
         const val READINESS_INTERVAL_SECONDS = 5L
         val CANCEL_MATCH_ID = Regex("\"matchId\"\\s*:\\s*\"([^\"]+)\"")
         val CANCEL_REASON = Regex("\"reason\"\\s*:\\s*\"([^\"]*)\"")

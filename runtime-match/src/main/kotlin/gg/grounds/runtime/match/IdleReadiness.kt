@@ -1,6 +1,8 @@
 package gg.grounds.runtime.match
 
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
 import org.slf4j.LoggerFactory
 
 /** This GameServer's Agones state, as far as [IdleReadiness] moves it. Never throws. */
@@ -34,8 +36,8 @@ interface GameServerState {
  * scale-down cannot delete it mid-match. [tick] does the same if the counter goes up while it sits
  * `Ready`, in case that StartMatch never comes.
  *
- * Both methods hold the same lock, so a push that starts while [tick] is readying waits for it and
- * then sees [readied].
+ * A push invalidates a sampled idle period. A Ready already in flight must settle and then be
+ * compensated by Allocate before that push can build a round.
  */
 class IdleReadiness(
     private val idle: () -> Boolean,
@@ -49,36 +51,100 @@ class IdleReadiness(
     private var idleSince: Long? = null
     private var readied = false
 
-    /** A match is being accepted or is running. */
-    @Synchronized
+    private var generation = 0L
+    private var readying: CompletableFuture<Unit>? = null
+    private var allocating: CompletableFuture<Boolean>? = null
+    private var uncertainReady = false
+
+    /** Synchronous compatibility entry point for callers on a worker. */
     fun busy() {
-        idleSince = null
-        if (readied && state.allocate()) {
-            readied = false
-            logger.info("Hosting a match again; marked this GameServer Allocated")
-        }
+        busyAsync(Executor(Runnable::run)).join()
     }
 
-    /** Called periodically. */
-    @Synchronized
+    /** At most one Allocate in flight. Its confirmation gates new hosting after a Ready. */
+    internal fun busyAsync(executor: Executor): CompletableFuture<Boolean> {
+        val result = CompletableFuture<Boolean>()
+        val pendingReady =
+            synchronized(this) {
+                generation++
+                idleSince = null
+                val pending = readying
+                if (pending == null) {
+                    allocating?.let {
+                        return it
+                    }
+                    if (!readied && !uncertainReady) return CompletableFuture.completedFuture(true)
+                    allocating = result
+                }
+                pending
+            }
+        if (pendingReady != null) return pendingReady.thenCompose { busyAsync(executor) }
+        executor.execute {
+            var ok = false
+            try {
+                ok = state.allocate()
+            } finally {
+                synchronized(this) {
+                    if (ok) {
+                        readied = false
+                        uncertainReady = false
+                    }
+                    allocating = null
+                }
+                if (ok)
+                    logger.info("GameServer state updated (state=Allocated, reason=match_activity)")
+                result.complete(ok)
+            }
+        }
+        return result
+    }
+
     fun tick() {
         if (!idle()) return busy()
-        if (readied) {
-            // Allocated by the matchmaker while Ready: its StartMatch is on the way.
-            if ((advertised() ?: 0) > 0) busy()
-            return
+        val sample =
+            synchronized(this) {
+                if (readying != null || allocating != null) return
+                val now = clock()
+                val since = idleSince ?: now.also { idleSince = it }
+                if (!readied && now - since < grace.toNanos()) return
+                generation
+            }
+        val count = advertised()
+        val transition = CompletableFuture<Unit>()
+        val restore =
+            synchronized(this) {
+                if (generation != sample || readying != null || allocating != null || !idle())
+                    return
+                if (readied) {
+                    if (count == null || count <= 0) return
+                    true
+                } else {
+                    if (count != 0) {
+                        idleSince = clock()
+                        return
+                    }
+                    readying = transition
+                    false
+                }
+            }
+        if (restore) return busy()
+        var ok = false
+        try {
+            ok = state.ready()
+        } finally {
+            synchronized(this) {
+                readied = ok
+                uncertainReady = !ok
+                if (!ok) idleSince = clock()
+                readying = null
+            }
+            if (ok)
+                logger.info(
+                    "GameServer state updated (state=Ready, graceSeconds={})",
+                    grace.seconds,
+                )
+            transition.complete(Unit)
         }
-        val now = clock()
-        val since = idleSince ?: now.also { idleSince = it }
-        if (now - since < grace.toNanos()) return
-        // Not 0 means a match is on its way, or the sidecar did not answer. Either way, wait
-        // another grace period.
-        if (advertised() != 0 || !state.ready()) {
-            idleSince = now
-            return
-        }
-        readied = true
-        logger.info("No match for {}s; marked this GameServer Ready", grace.seconds)
     }
 
     companion object {

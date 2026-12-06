@@ -26,7 +26,9 @@ interface PreparedMatchHandler : MatchHandler {
 
     /**
      * The matchmaker gave up on [matchId] before its players came — it was not ready in time, or
-     * too many of them left the queue. Discard the round. The runtime frees its slot itself.
+     * too many of them left the queue. Discard the round. The runtime frees its slot itself. This
+     * callback runs off the game tick. Schedule live world and player cleanup on the owning
+     * Minestom thread.
      */
     fun cancel(matchId: String, reason: String) {}
 }

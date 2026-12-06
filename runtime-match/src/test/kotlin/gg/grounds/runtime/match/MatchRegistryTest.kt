@@ -1,10 +1,20 @@
 package gg.grounds.runtime.match
 
+import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
+import org.junit.jupiter.params.provider.ValueSource
 
 class MatchRegistryTest {
     @Test
@@ -99,6 +109,164 @@ class MatchRegistryTest {
 
         assertEquals(1, counters.decrements)
         assertEquals(1, registry.live(), "the accepted match must still be hosted")
+    }
+
+    @Test
+    fun `a finished allocation cannot be started or released again`() {
+        val counters = FakeMatchCounters()
+        val registry = MatchRegistry(counters)
+        val match = testMatch("finished")
+        assertTrue(registry.accept(match) {})
+        registry.finish(match.matchId)
+        var replayed = false
+        assertFalse(registry.accept(match) { replayed = true })
+        assertFalse(replayed)
+        registry.finish(match.matchId)
+        assertEquals(1, counters.decrements)
+    }
+
+    @Test
+    fun `replaying a refusal never runs the handler or releases its allocation again`() {
+        val counters = FakeMatchCounters()
+        val registry = MatchRegistry(counters)
+        val match = testMatch("refused")
+        var starts = 0
+        repeat(2) {
+            assertFalse(
+                registry.accept(match) {
+                    starts++
+                    error("full")
+                }
+            )
+        }
+        assertEquals(1, starts)
+        assertEquals(1, counters.decrements)
+    }
+
+    @Test
+    fun `active and terminal capacities and terminal age bound ownership`() {
+        var clock = 0L
+        val counters = FakeMatchCounters()
+        val registry =
+            MatchRegistry(counters, null, 1, 2, java.time.Duration.ofNanos(10), { clock })
+        assertTrue(registry.accept(testMatch("live")) {})
+        assertFalse(registry.accept(testMatch("refused")) {})
+        assertFalse(registry.accept(testMatch("refused")) {})
+        registry.finish("live")
+        assertFalse(registry.accept(testMatch("live")) {})
+        assertTrue(registry.accept(testMatch("other")) {})
+        registry.finish("other")
+        assertTrue(registry.accept(testMatch("refused")) {}, "oldest terminal ID was evicted")
+        registry.finish("refused")
+        clock = 10
+        assertTrue(registry.accept(testMatch("other")) {}, "terminal ID expired")
+        assertEquals(4, counters.decrements)
+    }
+
+    @ParameterizedTest
+    @CsvSource("false,true", "true,true", "false,false", "true,false")
+    fun `retirement during Allocate fences the late result from the next owner`(
+        cancel: Boolean,
+        ok: Boolean,
+    ) {
+        val allocating = CountDownLatch(1)
+        val confirm = CountDownLatch(1)
+        val first = AtomicBoolean(true)
+        val counters = FakeMatchCounters()
+        var now = 0L
+        val registry =
+            MatchRegistry(counters, null, retention = Duration.ofNanos(10), clock = { now }) {
+                if (first.getAndSet(false)) {
+                    allocating.countDown()
+                    check(confirm.await(5, TimeUnit.SECONDS))
+                    check(ok) { "allocation denied" }
+                }
+            }
+        val match = testMatch("reused")
+        val staleStarts = AtomicInteger()
+        val attempt =
+            CompletableFuture.supplyAsync {
+                registry.accept(match) { staleStarts.incrementAndGet() }
+            }
+        try {
+            assertTrue(allocating.await(1, TimeUnit.SECONDS))
+            if (cancel) MatchHostService(registry) {}.cancel(match.matchId, "cancelled")
+            else registry.finish(match.matchId)
+            assertFalse(registry.accept(match) { error("terminal replay") })
+            assertEquals(1, counters.decrements)
+            now = 10
+            assertTrue(registry.accept(match) {})
+            confirm.countDown()
+            assertFalse(attempt.get(1, TimeUnit.SECONDS))
+            assertEquals(0, staleStarts.get(), "late Allocate started the retired attempt")
+            assertEquals(1, registry.live())
+            registry.finish(match.matchId)
+            assertEquals(2, counters.decrements)
+        } finally {
+            confirm.countDown()
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `cancel during committed startup defers cleanup and capacity release until the handler returns`(
+        fails: Boolean
+    ) {
+        val counters = FakeMatchCounters()
+        val now = AtomicLong()
+        val registry =
+            MatchRegistry(counters, null, retention = Duration.ofNanos(10), clock = now::get)
+        val match = testMatch("committed")
+        val building = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val world = AtomicBoolean()
+        val cancellations = AtomicInteger()
+        val cleaning = CountDownLatch(1)
+        val finishCleanup = CountDownLatch(1)
+        val handler =
+            object : PreparedMatchHandler {
+                override fun start(match: PushedMatch) {
+                    building.countDown()
+                    check(resume.await(5, TimeUnit.SECONDS))
+                    world.set(true)
+                    if (fails) error("setup failed after building")
+                }
+
+                override fun prepared(match: PushedMatch) = CompletableFuture.completedFuture(Unit)
+
+                override fun cancel(matchId: String, reason: String) {
+                    cancellations.incrementAndGet()
+                    cleaning.countDown()
+                    check(finishCleanup.await(5, TimeUnit.SECONDS))
+                    world.set(false)
+                }
+            }
+        val service = MatchHostService(registry, handler)
+        val attempt = CompletableFuture.supplyAsync { registry.accept(match, handler) }
+        try {
+            assertTrue(building.await(1, TimeUnit.SECONDS))
+            CompletableFuture.runAsync { service.cancel(match.matchId, "cancelled") }
+                .get(1, TimeUnit.SECONDS)
+            registry.finish(match.matchId)
+            assertEquals(0, counters.decrements, "slot released while the handler was building")
+            assertEquals(0, cancellations.get())
+            assertFalse(registry.idle())
+            assertFalse(registry.accept(match) { error("restarted a retiring round") })
+            resume.countDown()
+            assertTrue(cleaning.await(1, TimeUnit.SECONDS))
+            now.set(10)
+            assertFalse(registry.accept(match) { error("restarted before cleanup finished") })
+            assertEquals(0, counters.decrements)
+            finishCleanup.countDown()
+            assertFalse(attempt.get(1, TimeUnit.SECONDS))
+            assertFalse(world.get(), "world survived cancellation")
+            assertEquals(1, cancellations.get())
+            assertEquals(1, counters.decrements)
+            assertTrue(registry.idle())
+        } finally {
+            resume.countDown()
+            finishCleanup.countDown()
+        }
     }
 
     private fun testMatch(matchId: String): PushedMatch =
