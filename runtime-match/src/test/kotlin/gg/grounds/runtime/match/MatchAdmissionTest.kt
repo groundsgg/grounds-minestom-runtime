@@ -169,6 +169,45 @@ class MatchAdmissionTest {
     }
 
     @Test
+    fun `a successful Allocate arriving after direct finish cannot start a world`() {
+        val allocating = CountDownLatch(1)
+        val confirm = CountDownLatch(1)
+        val readiness =
+            IdleReadiness(
+                { true },
+                { 0 },
+                object : GameServerState {
+                    override fun ready() = true
+
+                    override fun allocate(): Boolean {
+                        allocating.countDown()
+                        return confirm.await(5, TimeUnit.SECONDS)
+                    }
+                },
+                Duration.ZERO,
+            )
+        val host = module(readiness)
+        val starts = AtomicInteger()
+        val match = PushedMatch("direct", "duel", emptyList())
+        try {
+            readiness.tick()
+            val accepted =
+                CompletableFuture.supplyAsync {
+                    host.matches.accept(match) { starts.incrementAndGet() }
+                }
+            assertTrue(allocating.await(1, TimeUnit.SECONDS))
+            host.matches.finish(match.matchId)
+            confirm.countDown()
+            assertFalse(accepted.get(1, TimeUnit.SECONDS))
+            assertEquals(0, starts.get())
+            assertEquals(0, host.matches.live())
+        } finally {
+            confirm.countDown()
+            host.stop()
+        }
+    }
+
+    @Test
     fun `a lost accepted reply is diagnosed once and a replay keeps the hosted round`() {
         val starts = AtomicInteger()
         val host = module(handler = { starts.incrementAndGet() })

@@ -17,12 +17,21 @@ internal constructor(
 ) {
     constructor(counters: MatchCounters) : this(counters, null)
 
+    private enum class Phase {
+        ALLOCATING,
+        STARTING,
+        LIVE,
+        RETIRING,
+    }
+
     private class Entry(
         val match: PushedMatch,
         val signalsReady: Boolean,
         val onRetired: () -> Unit,
     ) {
         val accepted = CompletableFuture<Boolean>()
+        var phase = Phase.ALLOCATING
+        var afterStart: (() -> Unit)? = null
     }
 
     private val logger = LoggerFactory.getLogger(MatchRegistry::class.java)
@@ -48,8 +57,9 @@ internal constructor(
         val owner =
             synchronized(this) {
                 expire()
-                if (id in terminal) return false
-                active[id]
+                val current = active[id]
+                if (id in terminal || current?.phase == Phase.RETIRING) return false
+                current
                     ?: if (active.size >= capacity) {
                         remember(id)
                         null
@@ -63,21 +73,40 @@ internal constructor(
             return false
         }
         if (owner !== attempt) return owner.accepted.join()
-        try {
-            if (!allocationConfirmed) onAccepting()
-            handler.start(match)
-        } catch (failure: Throwable) {
-            logger.error("Match admission failed (matchId={})", id, failure)
-            retire(id, match)
-            return false
-        }
-        return synchronized(this) {
-            if (active[id] !== owner) false
-            else {
-                owner.accepted.complete(true)
+        val started =
+            try {
+                if (!allocationConfirmed) onAccepting()
+                synchronized(this) {
+                    if (active[id] !== attempt || attempt.phase != Phase.ALLOCATING) return false
+                    // From this point retirement is recorded immediately, but its cleanup and slot
+                    // release belong to the worker returning from this specific handler.
+                    attempt.phase = Phase.STARTING
+                }
+                handler.start(match)
                 true
+            } catch (failure: Throwable) {
+                logger.error("Match admission failed (matchId={})", id, failure)
+                false
             }
-        }
+        val cleanup =
+            synchronized(this) {
+                if (active[id] !== attempt) return false
+                if (attempt.phase == Phase.RETIRING) {
+                    // A concurrent finish during Allocate owns its cleanup. Only a committed
+                    // handler
+                    // receives a deferred retirement action.
+                    attempt.afterStart ?: return false
+                } else if (started) {
+                    attempt.phase = Phase.LIVE
+                    attempt.accepted.complete(true)
+                    return true
+                } else {
+                    beginRetirement(attempt)
+                    null
+                }
+            }
+        finishRetirement(attempt, cleanup)
+        return false
     }
 
     /** Refuse an unprocessed new ID without issuing a second relative update for a replay. */
@@ -98,32 +127,57 @@ internal constructor(
         expire()
         if (id in terminal) return MatchAdmission.Refused("match host refused the match")
         val owner = active[id] ?: return null
-        return if (owner.accepted.getNow(false)) MatchAdmission.Hosted(owner.signalsReady)
-        else MatchAdmission.DuplicatePending
+        return when (owner.phase) {
+            Phase.LIVE -> MatchAdmission.Hosted(owner.signalsReady)
+            Phase.RETIRING -> MatchAdmission.Refused("match host refused the match")
+            else -> MatchAdmission.DuplicatePending
+        }
     }
 
     @Synchronized internal fun contains(id: String) = id in active
 
     @Synchronized
     internal fun liveSignalsReady(id: String): Boolean? =
-        active[id]?.takeIf { it.accepted.getNow(false) }?.signalsReady
+        active[id]?.takeIf { it.phase == Phase.LIVE }?.signalsReady
 
-    @Synchronized internal fun owns(match: PushedMatch) = active[match.matchId]?.match === match
+    @Synchronized
+    internal fun owns(match: PushedMatch) =
+        active[match.matchId]?.let { it.match === match && it.phase == Phase.LIVE } == true
 
     internal fun retire(id: String, expected: PushedMatch? = null, cleanup: () -> Unit = {}) {
         val owner =
             synchronized(this) {
                 val current = active[id] ?: return
                 if (expected != null && current.match !== expected) return
-                active.remove(id)
-                remember(id)
-                current.accepted.complete(false)
+                if (current.phase == Phase.RETIRING) return
+                val starting = current.phase == Phase.STARTING
+                beginRetirement(current)
+                if (starting) {
+                    current.afterStart = cleanup
+                    return
+                }
                 current
             }
+        finishRetirement(owner, cleanup)
+    }
+
+    /** Called under the registry monitor. Keep the ID and its slot until cleanup has finished. */
+    private fun beginRetirement(owner: Entry) {
+        owner.phase = Phase.RETIRING
+        owner.accepted.complete(false)
+        revision++
+    }
+
+    private fun finishRetirement(owner: Entry, cleanup: (() -> Unit)?) {
         try {
             owner.onRetired()
-            cleanup()
+            cleanup?.invoke()
         } finally {
+            synchronized(this) {
+                val id = owner.match.matchId
+                check(active.remove(id, owner)) { "Retiring match lost ownership (matchId=$id)" }
+                remember(id)
+            }
             release()
         }
     }
@@ -156,11 +210,15 @@ internal constructor(
         }
     }
 
+    /**
+     * Requests retirement. A handler already committed to starting keeps its slot until it has
+     * returned and cleanup has run. The caller never waits for the handler or its Allocate.
+     */
     fun finish(matchId: String) {
         retire(matchId) { timeline?.finished(matchId) }
     }
 
-    @Synchronized fun live(): Int = active.values.count { it.accepted.getNow(false) }
+    @Synchronized fun live(): Int = active.values.count { it.phase == Phase.LIVE }
 
     @Synchronized fun idle(): Boolean = active.isEmpty() && queuedStarts == 0
 
