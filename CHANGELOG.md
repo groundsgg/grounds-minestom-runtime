@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.2](https://github.com/groundsgg/grounds-minestom-runtime/compare/v0.15.1...v0.15.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **runtime:** bound match I/O and fence retired admissions ([4f05b8b](https://github.com/groundsgg/grounds-minestom-runtime/commit/4f05b8bdea660eca4693b93926c9f088b0ac695e))
+
 ## [0.15.1](https://github.com/groundsgg/grounds-minestom-runtime/compare/v0.15.0...v0.15.1) (2026-11-08)
 
 
