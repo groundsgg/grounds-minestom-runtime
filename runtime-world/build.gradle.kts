@@ -8,7 +8,7 @@ dependencies {
 
     // Format 2 requires the corrected vanilla light-shape, opacity and source-state semantics.
     // Pin the same Grounds build used by the map worker, games and lobby.
-    implementation("net.minestom:minestom:2026.11.08-26.3-grounds")
+    implementation("net.minestom:minestom:2026.12.17a-26.4.1")
     implementation("org.slf4j:slf4j-api")
 
     // MapStore: the pin file is JSON, map bundles are tar.zst. commons-compress reads the tar;

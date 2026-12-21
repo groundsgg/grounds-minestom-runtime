@@ -164,7 +164,6 @@ object GroundsWorld {
         dimensionType: RegistryKey<DimensionType>,
     ): InstanceContainer {
         val instance = InstanceContainer(UUID.randomUUID(), dimensionType, loader, identity.key)
-        instance.hashedSeed = identity.hashedSeed
         instance.setChunkSupplier(::GroundsChunk)
         return instance
     }
