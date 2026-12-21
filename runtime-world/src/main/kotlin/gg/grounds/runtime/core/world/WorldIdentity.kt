@@ -5,16 +5,8 @@ import java.security.MessageDigest
 import net.kyori.adventure.key.Key
 
 /**
- * What a client can tell a world apart by: the dimension key and the hashed seed it receives in the
- * Login and Respawn packets.
- *
- * Minestom sends `minecraft:overworld` and seed `0` for every instance unless told otherwise, so
- * every map on the network looks like the same world. LOD mods cache per world under exactly these
- * two values (Distant Horizons: `<seed>@<dimension key>`; Voxy: a hash of seed and key), and then
- * show the previous map, or the lobby, in the distance. A map gets its own key and seed here.
- *
- * The identity is derived, never random: the same map always gets the same identity, so a cache a
- * player already has for it is reused, and different maps never share one.
+ * The dimension key identifies a map and its version in login and respawn packets. Minecraft 26.4
+ * no longer sends the hashed seed. Keep it as stable metadata for existing callers.
  */
 data class WorldIdentity(val key: Key, val hashedSeed: Long) {
     companion object {

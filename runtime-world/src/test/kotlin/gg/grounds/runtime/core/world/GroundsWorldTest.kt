@@ -26,13 +26,12 @@ class GroundsWorldTest {
     }
 
     @Test
-    fun `world is sent to clients under the map's key and seed`(@TempDir map: Path) {
+    fun `world is sent to clients under the map's dimension key`(@TempDir map: Path) {
         val identity = WorldIdentity.of("survivalgames/breeze", 3)
 
         val instance = GroundsWorld.open(map, identity)
 
         assertEquals("grounds:survivalgames_breeze_v3", instance.dimensionName)
-        assertEquals(identity.hashedSeed, instance.hashedSeed)
         assertEquals(DimensionType.OVERWORLD, instance.dimensionType)
     }
 

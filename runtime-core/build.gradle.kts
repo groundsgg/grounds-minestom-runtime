@@ -8,7 +8,7 @@ dependencies {
     api(project(":runtime-world"))
     implementation("gg.grounds:library-jvm-modules-module-core:0.1.0")
     // Keep the runtime on the same corrected Grounds engine as runtime-world.
-    implementation("net.minestom:minestom:2026.11.08-26.3-grounds")
+    implementation("net.minestom:minestom:2026.12.17a-26.4.1")
     implementation("org.slf4j:slf4j-api")
 
     // The metrics endpoint. Micrometer rather than a hand-written exposition format, because its
