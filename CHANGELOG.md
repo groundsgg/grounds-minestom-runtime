@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.0](https://github.com/groundsgg/grounds-minestom-runtime/compare/v0.15.1...v0.16.0) (2026-12-22)
+
+
+### Features
+
+* **runtime:** accept Minecraft 26.4 logins behind Velocity on 26.4.1 ([#58](https://github.com/groundsgg/grounds-minestom-runtime/issues/58)) ([c7ba20f](https://github.com/groundsgg/grounds-minestom-runtime/commit/c7ba20f77c8d86dec05bb82aa712fc18a19501c5))
+* **runtime:** update world identity handling for Minecraft 26.4.1 ([#57](https://github.com/groundsgg/grounds-minestom-runtime/issues/57)) ([a40b5db](https://github.com/groundsgg/grounds-minestom-runtime/commit/a40b5dbb9585c6d9676732645f464646f06e4658))
+
+
+### Bug Fixes
+
+* **runtime:** bound match I/O and fence retired admissions ([4f05b8b](https://github.com/groundsgg/grounds-minestom-runtime/commit/4f05b8bdea660eca4693b93926c9f088b0ac695e))
+
 ## [0.15.1](https://github.com/groundsgg/grounds-minestom-runtime/compare/v0.15.0...v0.15.1) (2026-11-08)
 
 
