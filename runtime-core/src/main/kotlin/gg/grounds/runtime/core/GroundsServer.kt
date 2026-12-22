@@ -45,6 +45,7 @@ private constructor(private val config: RuntimeConfig, composition: GroundsModul
         logger.info("Activated Grounds modules: {}", modules.joinToString { it.id })
 
         val minecraftServer = MinecraftServer.init(createRuntimeAuth(config))
+        if (MinecraftServer.process().auth() is Auth.Velocity) installVelocityHandshakeSupport()
         applyRuntimeBrand(config)
         startMetrics()
         val context =
