@@ -1,6 +1,7 @@
+---
 name: Docker
 
-on:
+"on":
   push:
     branches:
       - main
@@ -20,6 +21,8 @@ concurrency:
 jobs:
   docker-build-push:
     uses: groundsgg/.github/.github/workflows/docker-gradle-build-push.yml@main
+    with:
+      pr-local-snapshot: true
     secrets: inherit
     permissions:
       contents: write
